@@ -2,8 +2,11 @@
 // Node 22 stdlib only. Pipeline per image:
 //   1. decode the stored input PNG (inflate + unfilter) to RGBA
 //   2. screen colour-type forms (palette / grey / grey+alpha / RGB / RGBA, incl. tRNS key)
-//      x filter choices (fixed, minsum, fewest-pairs, per-row brute force weighed by real deflate)
-//   3. re-deflate the winner at zlib level 9 across strategies and keep the smallest
+//      x filter choices (fixed, fewest-pairs, per-row brute force weighed by real deflate)
+//   3. re-deflate the winner two ways and keep the smallest stream: zlib level 9 across
+//      strategies, and an optimal-parse deflate (shortest-path parse under an iterated
+//      Huffman cost model, per-block Huffman tables with recursive split trials);
+//      the optimal-parse stream is verified by re-inflating it before it may win
 //   4. write a minimal PNG (IHDR, PLTE?, tRNS?, IDAT, IEND), bit depth 8, not interlaced.
 // Deterministic: no clock, no randomness, no environment input beyond /input and /output paths.
 import { inflateSync, deflateSync, constants } from 'node:zlib';
@@ -262,7 +265,7 @@ function formsOf(rgba) {
     if (key !== null) trns = Uint8Array.of(0, key >>> 16, 0, (key >>> 8) & 0xff, 0, key & 0xff);
   }
   const bpp = { 0: 1, 2: 3, 4: 2, 6: 4 }[ct];
-  forms.push({ colourType: ct, bpp, samples: samplesOf(rgba, ct), plte: null, trns, filters: [0, 1, 2, 4, 'minsum', 'pairs', 'brute'] });
+  forms.push({ colourType: ct, bpp, samples: samplesOf(rgba, ct), plte: null, trns, filters: [0, 1, 2, 4, 'pairs', 'brute'] });
   return forms;
 }
 
@@ -369,8 +372,12 @@ function bestDeflate(data) {
   return best;
 }
 
-// ---------- zopfli-lite deflate (dynamic-Huffman blocks, hash-chain LZ77, lazy matching) ----------
+// ---------- optimal-parse deflate (dynamic-Huffman blocks, hash-chain LZ77, DP shortest-path parse) ----------
 // A second encoder, run beside zlib level 9; the smaller stream wins per image. Pure stdlib.
+// The parse is a true shortest-path (dynamic programming) parse per ~1 MiB block under a Huffman
+// cost model iterated from the previous parse, like zopfli: match lengths are tried at every
+// length up to 48 and at each length-symbol bucket edge beyond that (the cost is constant inside
+// a bucket, so interior lengths of long matches are dominated).
 const LEN_BASE = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
 const LEN_EXTRA = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
 const DIST_BASE = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
@@ -532,29 +539,26 @@ function adler32(bytes) {
 }
 function deflateOptimal(data) {
   const n = data.length;
-  const blockSize = 262144;
-  const iterations = 2;
-  const maxChain = 4096;
-  const goodLength = 32;
-  const niceLength = 258;
+  const blockSize = 1048576;
+  const iterations = n > 2831152 ? 2 : 3;
+  const maxChain = 192;
   const HASH_MASK = 65535;
   const head = new Int32Array(65536).fill(-1);
   const prev = new Int32Array(n).fill(-1);
-  const llCache = new Int16Array(n).fill(-1);
-  const distCache = new Int32Array(n).fill(-1);
+  const matchLenCache = new Int16Array(n).fill(-1);
+  const matchDistCache = new Int32Array(n).fill(-1);
   let insertedUpTo = -1;
   const hashAt = (p) => ((data[p] << 10) ^ (data[p + 1] << 5) ^ data[p + 2]) & HASH_MASK;
-  const insert = (p) => {
-    const h = hashAt(p);
-    prev[p] = head[h];
-    head[h] = p;
-  };
   const ensureInserted = (p) => {
-    for (let q = insertedUpTo + 1; q <= p && q < n - 2; q++) insert(q);
+    for (let q = insertedUpTo + 1; q <= p && q < n - 2; q++) {
+      const h = hashAt(q);
+      prev[q] = head[h];
+      head[h] = q;
+    }
     if (p > insertedUpTo) insertedUpTo = Math.min(p, n - 3);
   };
   const longestMatch = (p) => {
-    const cached = llCache[p];
+    const cached = matchLenCache[p];
     if (cached >= 0) return cached;
     ensureInserted(p);
     const maxLen = Math.min(258, n - p);
@@ -564,34 +568,40 @@ function deflateOptimal(data) {
       let chain = maxChain;
       const limit = p - 32768;
       while (cur > limit && chain-- > 0) {
-        if (data[cur] === data[p] && data[cur + 1] === data[p + 1] && data[cur + 2] === data[p + 2]) {
-          let len = 3;
+        if (data[cur + bestLen] === data[p + bestLen] && data[cur] === data[p]) {
+          let len = 0;
           while (len < maxLen && data[cur + len] === data[p + len]) len++;
           if (len > bestLen) {
             bestLen = len; bestDist = p - cur;
-            if (len >= niceLength || len >= maxLen) break;
-            if (len >= goodLength) chain = Math.min(chain, maxChain >> 2);
+            if (len >= maxLen) break;
+            if (len >= 64) chain = Math.min(chain, 48);
           }
         }
         cur = prev[cur];
       }
     }
-    llCache[p] = bestLen;
-    distCache[p] = bestDist;
+    matchLenCache[p] = bestLen;
+    matchDistCache[p] = bestDist;
     return bestLen;
   };
-  const litCost = new Float64Array(256);
+  const BUCKET_MAX = [];
+  for (let sym = 0; sym < 29; sym++) {
+    let mx = 0;
+    for (let l = 3; l <= 258; l++) if (LEN_SYM_OF[l] === sym) mx = l;
+    if (mx) BUCKET_MAX.push(mx);
+  }
+  const litCost = new Float64Array(288);
   const lenCost = new Float64Array(259);
   const distCost = new Float64Array(32769);
   const setCosts = (litLengths, distLengths) => {
-    for (let s = 0; s < 256; s++) litCost[s] = litLengths[s];
+    for (let s = 0; s < 288; s++) litCost[s] = litLengths[s] === 0 ? 1e9 : litLengths[s];
     for (let l = 3; l <= 258; l++) {
       const sym = LEN_SYM_OF[l];
-      lenCost[l] = litLengths[257 + sym] + LEN_EXTRA[sym];
+      lenCost[l] = litCost[257 + sym] + LEN_EXTRA[sym];
     }
     for (let d = 1; d <= 32768; d++) {
       const sym = DIST_SYM_OF[d];
-      distCost[d] = distLengths[sym] + DIST_EXTRA[sym];
+      distCost[d] = (distLengths[sym] === 0 ? 1e9 : distLengths[sym]) + DIST_EXTRA[sym];
     }
   };
   const fixedLit = new Uint8Array(288);
@@ -600,33 +610,56 @@ function deflateOptimal(data) {
   for (let s = 256; s < 280; s++) fixedLit[s] = 7;
   for (let s = 280; s < 288; s++) fixedLit[s] = 8;
   const fixedDist = new Uint8Array(32).fill(5);
+  const costs = new Float64Array(blockSize + 1);
+  const choiceLen = new Int16Array(blockSize + 1);
+  const choiceDist = new Int32Array(blockSize + 1);
   const parseBlock = (start, end) => {
-    const toks = [];
-    const dists = [];
-    let i = start;
-    while (i < end) {
+    const size = end - start;
+    costs.fill(Infinity, 0, size + 1);
+    costs[0] = 0;
+    for (let j = 0; j < size; j++) {
+      const ci = costs[j];
+      if (ci === Infinity) continue;
+      const i = start + j;
+      const cl = ci + litCost[data[i]];
+      if (cl < costs[j + 1]) { costs[j + 1] = cl; choiceLen[j + 1] = 1; choiceDist[j + 1] = 0; }
       const rem = end - i;
-      if (rem < 3) { toks.push(data[i]); dists.push(0); i++; continue; }
-      const ll = longestMatch(i);
-      if (ll < 3) { toks.push(data[i]); dists.push(0); i++; continue; }
-      const dist = distCache[i];
-      const costMatch = lenCost[ll] + distCost[dist];
-      let costAlt = litCost[data[i]];
-      if (i + 1 < end && end - (i + 1) >= 3) {
-        const ll2 = longestMatch(i + 1);
-        if (ll2 >= 3) costAlt += lenCost[ll2] + distCost[distCache[i + 1]];
-        else costAlt += litCost[data[i + 1]];
-      } else if (i + 1 < end) {
-        costAlt += litCost[data[i + 1]];
-      }
-      if (costMatch <= costAlt) {
-        const take = Math.min(ll, end - i);
-        toks.push(256 + take); dists.push(dist);
-        i += take;
-      } else {
-        toks.push(data[i]); dists.push(0); i++;
+      if (rem >= 3) {
+        const ll = longestMatch(i);
+        if (ll >= 3) {
+          const d = matchDistCache[i];
+          const dc = distCost[d];
+          const maxL = Math.min(ll, rem);
+          if (maxL <= 48) {
+            for (let l = 3; l <= maxL; l++) {
+              const cand = ci + lenCost[l] + dc;
+              if (cand < costs[j + l]) { costs[j + l] = cand; choiceLen[j + l] = l; choiceDist[j + l] = d; }
+            }
+          } else {
+            for (let b = 0; b < BUCKET_MAX.length; b++) {
+              let l = BUCKET_MAX[b];
+              if (l > maxL) l = maxL;
+              if (l >= 3) {
+                const cand = ci + lenCost[l] + dc;
+                if (cand < costs[j + l]) { costs[j + l] = cand; choiceLen[j + l] = l; choiceDist[j + l] = d; }
+              }
+              if (BUCKET_MAX[b] >= maxL) break;
+            }
+          }
+        }
       }
     }
+    const revT = [];
+    const revD = [];
+    let j = size;
+    while (j > 0) {
+      const l = choiceLen[j] || 1;
+      if (l === 1) { revT.push(data[start + j - 1]); revD.push(0); j -= 1; }
+      else { revT.push(256 + l); revD.push(choiceDist[j]); j -= l; }
+    }
+    const toks = new Array(revT.length);
+    const dists = new Array(revD.length);
+    for (let k = 0; k < revT.length; k++) { toks[k] = revT[revT.length - 1 - k]; dists[k] = revD[revD.length - 1 - k]; }
     return { toks, dists };
   };
   const countFreqs = (toks, dists) => {
@@ -729,32 +762,6 @@ function deflateOptimal(data) {
     }
     bw.writeCode(litCodes[256], litLengths[256]);
   };
-  // Encode a token list as one dynamic block, or split it in two at the token boundary
-  // nearest the byte midpoint when that is smaller (own Huffman tables per half).
-  const emitTokens = (bw, toks, dists, isFinal, depth) => {
-    const snap = () => ({ n: bw.bytes.length, buf: bw.bitBuf, len: bw.bitLen });
-    const restore = (s) => { bw.bytes.length = s.n; bw.bitBuf = s.buf; bw.bitLen = s.len; };
-    const bitsOf = (s) => (bw.bytes.length - s.n) * 8 + (bw.bitLen - s.len);
-    const s0 = snap();
-    encodeBlock(bw, toks, dists, isFinal);
-    const whole = bitsOf(s0);
-    if (depth <= 0 || toks.length < 64) return;
-    let total = 0;
-    for (let k = 0; k < toks.length; k++) total += toks[k] < 256 ? 1 : toks[k] - 256;
-    if (total < 32768) return;
-    const half = total >> 1;
-    let acc = 0, cut = 0;
-    for (let k = 0; k < toks.length; k++) {
-      acc += toks[k] < 256 ? 1 : toks[k] - 256;
-      if (acc >= half) { cut = k + 1; break; }
-    }
-    if (cut <= 0 || cut >= toks.length) return;
-    restore(s0);
-    const s1 = snap();
-    emitTokens(bw, toks.slice(0, cut), dists.slice(0, cut), false, depth - 1);
-    emitTokens(bw, toks.slice(cut), dists.slice(cut), isFinal, depth - 1);
-    if (bitsOf(s1) >= whole) { restore(s0); encodeBlock(bw, toks, dists, isFinal); }
-  };
   const bw = new BitWriter();
   for (let start = 0; start < n;) {
     const end = Math.min(n, start + blockSize);
@@ -768,7 +775,35 @@ function deflateOptimal(data) {
       setCosts(litLengths, distLengths);
       parsed = parseBlock(start, end);
     }
-    emitTokens(bw, parsed.toks, parsed.dists, isFinal, 2);
+    {
+      // Encode-side trial: one Huffman table for the block, or the token list split at
+      // byte-midpoints (recursively, depth 2) with a table per part; the smallest wins.
+      const emit = (bw2, toks, dists, fin, depth) => {
+        const snap = () => ({ n: bw2.bytes.length, buf: bw2.bitBuf, len: bw2.bitLen });
+        const restore = (sn) => { bw2.bytes.length = sn.n; bw2.bitBuf = sn.buf; bw2.bitLen = sn.len; };
+        const bits = (sn) => (bw2.bytes.length - sn.n) * 8 + (bw2.bitLen - sn.len);
+        const s0 = snap();
+        encodeBlock(bw2, toks, dists, fin);
+        if (depth <= 0 || toks.length < 64) return;
+        let total = 0;
+        for (let k = 0; k < toks.length; k++) total += toks[k] < 256 ? 1 : toks[k] - 256;
+        if (total < 32768) return;
+        const half = total >> 1;
+        let acc = 0, cut = 0;
+        for (let k = 0; k < toks.length; k++) {
+          acc += toks[k] < 256 ? 1 : toks[k] - 256;
+          if (acc >= half) { cut = k + 1; break; }
+        }
+        if (cut <= 0 || cut >= toks.length) return;
+        const whole = bits(s0);
+        restore(s0);
+        const s1 = snap();
+        emit(bw2, toks.slice(0, cut), dists.slice(0, cut), false, depth - 1);
+        emit(bw2, toks.slice(cut), dists.slice(cut), fin, depth - 1);
+        if (bits(s1) >= whole) { restore(s0); encodeBlock(bw2, toks, dists, fin); }
+      };
+      emit(bw, parsed.toks, parsed.dists, isFinal, 2);
+    }
     start = end;
   }
   const raw = bw.finish();
@@ -795,7 +830,12 @@ for (const id of readdirSync(I).sort()) {
   const image = decodePng(new Uint8Array(readFileSync(join(I, id, 'image.png'))));
   const best = screen(image.rgba, image.width, image.height);
   const z9 = bestDeflate(best.data);
-  const mine = deflateOptimal(best.data);
+  let mine = deflateOptimal(best.data);
+  try {
+    const back = inflateSync(mine, { maxOutputLength: best.data.length + 1 });
+    if (back.length !== best.data.length) mine = z9;
+    else for (let i = 0; i < back.length; i++) if (back[i] !== best.data[i]) { mine = z9; break; }
+  } catch { mine = z9; }
   const idat = mine.length < z9.length ? mine : new Uint8Array(z9);
   mkdirSync(join(O, id), { recursive: true });
   writeFileSync(join(O, id, 'image.png'), pngOfForm(image.width, image.height, best.form, idat));
